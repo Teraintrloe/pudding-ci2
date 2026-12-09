@@ -99,7 +99,9 @@ jobs:
         env:
           # keep going after errors so one run reports every compile failure
           MAKEFLAGS: ${{ inputs.keep_going == 'false' && '' || '-k' }}
-        run: bash build.sh
+        run: |
+          set -o pipefail
+          bash build.sh 2>&1 | tee /tmp/build.log
 
       - name: Package build tree for local compiles
         if: always()
@@ -176,6 +178,18 @@ jobs:
           name: xnu-kernel
           path: out/
           if-no-files-found: warn
+
+      - name: Upload compile errors
+        if: failure()
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          grep -hE "(error|fatal error):" /tmp/build.log | head -120 > errors.txt || true
+          wc -l errors.txt
+          TAG="err-${GITHUB_RUN_ID}"
+          gh release create "$TAG" --title "compile errors ${GITHUB_RUN_ID}" \
+            --prerelease --notes "error lines only" errors.txt \
+          || gh release upload "$TAG" errors.txt --clobber
 
       - name: Publish kernel to Release
         if: success()
