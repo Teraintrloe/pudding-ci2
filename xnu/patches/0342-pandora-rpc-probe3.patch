@@ -1,0 +1,158 @@
+diff --git a/osfmk/ipc/ipc_kmsg.c b/osfmk/ipc/ipc_kmsg.c
+index c029751..963464f 100644
+--- a/osfmk/ipc/ipc_kmsg.c
++++ b/osfmk/ipc/ipc_kmsg.c
+@@ -111,6 +111,8 @@
+ #include <ipc/ipc_object.h>
+ #include <ipc/ipc_space.h>
+ #include <ipc/ipc_port.h>
++#include <kern/task.h>
++#include <ipc/pandora_rpc_probe.h>
+ #include <ipc/ipc_right.h>
+ #include <ipc/ipc_hash.h>
+ #include <ipc/ipc_importance.h>
+@@ -2802,6 +2804,9 @@ ipc_kmsg_send(
+ #endif /* IMPORTANCE_INHERITANCE */
+ 
+ 	hdr = ikm_header(kmsg);
++	pandora_rpc_log('S', task_pid(current_task()), hdr->msgh_id,
++	    (unsigned)option64, hdr->msgh_size, (uintptr_t)hdr->msgh_remote_port,
++	    hdr->msgh_remote_port);
+ 	/* don't allow the creation of a circular loop */
+ 	if (hdr->msgh_bits & MACH_MSGH_BITS_CIRCULAR) {
+ 		ipc_kmsg_destroy(kmsg, IPC_KMSG_DESTROY_ALL);
+@@ -6366,6 +6371,9 @@ ipc_kmsg_copyout(
+ 	mach_msg_return_t mr;
+ 
+ 	ikm_validate_sig(kmsg);
++	pandora_rpc_log('R', task_pid(current_task()), ikm_header(kmsg)->msgh_id,
++	    (unsigned)option, ikm_header(kmsg)->msgh_size,
++	    (uintptr_t)ikm_header(kmsg)->msgh_remote_port, MACH_PORT_NULL);
+ 
+ 	mr = ipc_kmsg_copyout_header(kmsg, space, option);
+ 	if (mr != MACH_MSG_SUCCESS) {
+diff --git a/osfmk/ipc/pandora_rpc_probe.h b/osfmk/ipc/pandora_rpc_probe.h
+new file mode 100644
+index 0000000..4f33e04
+--- /dev/null
++++ b/osfmk/ipc/pandora_rpc_probe.h
+@@ -0,0 +1,119 @@
++/*
++ * PATCH 0342: pandora_rpc_probe v3 -- message-level probe for the display RPC.
++ *
++ * Adds the receiver identity to the send line: xnu resolves the destination
++ * name to an ipc_port_t ("port"), and the task that holds its receive right
++ * lives at port->ip_receiver->is_task. ip_get_receiver() needs the port lock,
++ * which ipc_kmsg_send() already holds at this point (ip_mq_lock).
++ *
++ * Observation only. pandora_rpc=1 enables, pandora_rpc_max caps per id (128).
++ * Filter: exact id 0x5B9171, (subsys<<16) form, or any sync RPC.
++ */
++#ifndef _IPC_PANDORA_RPC_PROBE_H_
++#define _IPC_PANDORA_RPC_PROBE_H_
++
++#include <pexpert/pexpert.h>
++#include <ipc/ipc_port.h>
++#include <ipc/ipc_space.h>
++#include <kern/task.h>
++
++#define PANDORA_RPC_ID_EXACT	0x5B9171u
++#define PANDORA_RPC_SUBSYS	0x5B91u
++#define PANDORA_RPC_IDS		16
++
++static int      prpc_state = 0;		/* 0 unknown, 1 on, 2 off */
++static unsigned prpc_max = 128;
++static unsigned prpc_seen[PANDORA_RPC_IDS];
++static unsigned prpc_ids[PANDORA_RPC_IDS];
++
++static inline int
++pandora_rpc_enabled(void)
++{
++	if (prpc_state == 0) {
++		int on = 0;
++		prpc_state = (PE_parse_boot_argn("pandora_rpc", &on, sizeof(on)) && on) ? 1 : 2;
++		if (prpc_state == 1) {
++			unsigned m = 0;
++			if (PE_parse_boot_argn("pandora_rpc_max", &m, sizeof(m)) && m != 0) {
++				prpc_max = m;
++			}
++			printf("PANDORA RPC: probe v3 on, id %#x subsys %#x max %u\n",
++			    PANDORA_RPC_ID_EXACT, PANDORA_RPC_SUBSYS, prpc_max);
++		}
++	}
++	return prpc_state == 1;
++}
++
++static inline int
++pandora_rpc_match(mach_msg_id_t id, unsigned opt)
++{
++	unsigned u = (unsigned)id;
++	if (u == PANDORA_RPC_ID_EXACT) {
++		return 1;
++	}
++	if ((u >> 16) == PANDORA_RPC_SUBSYS) {
++		return 1;
++	}
++	if (opt & MACH_SEND_SYNC_OVERRIDE) {
++		return 1;
++	}
++	return 0;
++}
++
++/* 持有目的端口接收权的 task 的 pid；拿不到时返回 -1（名字端口 / 未激活 / 内核对象） */
++static inline int
++pandora_rpc_port_owner(mach_port_name_t dst_name, mach_port_name_t self_name)
++{
++	ipc_space_t space = current_space();
++	ipc_port_t port = IP_NULL;
++	if (dst_name == MACH_PORT_NULL || dst_name == self_name) {
++		return -1;
++	}
++	if (ipc_object_copyin(space, dst_name, MACH_MSG_TYPE_COPY_SEND, (ipc_object_t *)&port) != KERN_SUCCESS) {
++		return -1;
++	}
++	int pid = -1;
++	if (port != IP_NULL) {
++		ipc_space_t rcv = ip_get_receiver(port);
++		if (rcv != IPC_space_null && rcv->is_task != TASK_NULL) {
++			pid = task_pid(rcv->is_task);
++		}
++		ipc_object_destroy((ipc_object_t)port, MACH_MSG_TYPE_PORT_SEND);
++	}
++	return pid;
++}
++
++static inline void
++pandora_rpc_log(char side, int pid, mach_msg_id_t id, unsigned opt,
++    unsigned size, uintptr_t dst, mach_port_name_t dst_name)
++{
++	if (!pandora_rpc_enabled()) {
++		return;
++	}
++	if (!pandora_rpc_match(id, opt)) {
++		return;
++	}
++	for (unsigned i = 0; i < PANDORA_RPC_IDS; i++) {
++		if (prpc_seen[i] == 0 || prpc_ids[i] == (unsigned)id) {
++			if (prpc_seen[i] >= prpc_max) {
++				return;
++			}
++			prpc_ids[i] = (unsigned)id;
++			prpc_seen[i]++;
++			break;
++		}
++		if (i == PANDORA_RPC_IDS - 1) {
++			return;		/* id table full: stay silent */
++		}
++	}
++	if (side == 'S') {
++		int owner = pandora_rpc_port_owner(dst_name, MACH_PORT_NULL);
++		printf("PANDORA RPC: S pid %d msgh_id %#x opt %#x size %u dstname %#x owner %d\n",
++		    pid, (unsigned)id, opt, size, (unsigned)dst_name, owner);
++	} else {
++		printf("PANDORA RPC: R pid %d msgh_id %#x opt %#x size %u dstname %#x\n",
++		    pid, (unsigned)id, opt, size, (unsigned)dst_name);
++	}
++}
++
++#endif /* _IPC_PANDORA_RPC_PROBE_H_ */
