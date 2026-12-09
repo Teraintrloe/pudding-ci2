@@ -1,0 +1,127 @@
+diff --git a/osfmk/ipc/ipc_kmsg.c b/osfmk/ipc/ipc_kmsg.c
+index c029751..7e943c6 100644
+--- a/osfmk/ipc/ipc_kmsg.c
++++ b/osfmk/ipc/ipc_kmsg.c
+@@ -94,6 +94,8 @@
+ #include <kern/cpu_data.h>
+ #include <kern/policy_internal.h>
+ #include <kern/mach_filter.h>
++#include <kern/task.h>
++#include <ipc/pandora_rpc_probe.h>
+ 
+ #include <pthread/priority_private.h>
+ 
+@@ -2802,6 +2804,8 @@ ipc_kmsg_send(
+ #endif /* IMPORTANCE_INHERITANCE */
+ 
+ 	hdr = ikm_header(kmsg);
++	pandora_rpc_log('S', task_pid(current_task()), hdr->msgh_id,
++	    (unsigned)option64, hdr->msgh_size, (uintptr_t)hdr->msgh_remote_port);
+ 	/* don't allow the creation of a circular loop */
+ 	if (hdr->msgh_bits & MACH_MSGH_BITS_CIRCULAR) {
+ 		ipc_kmsg_destroy(kmsg, IPC_KMSG_DESTROY_ALL);
+@@ -6366,6 +6370,9 @@ ipc_kmsg_copyout(
+ 	mach_msg_return_t mr;
+ 
+ 	ikm_validate_sig(kmsg);
++	pandora_rpc_log('R', task_pid(current_task()), ikm_header(kmsg)->msgh_id,
++	    (unsigned)option, ikm_header(kmsg)->msgh_size,
++	    (uintptr_t)ikm_header(kmsg)->msgh_remote_port);
+ 
+ 	mr = ipc_kmsg_copyout_header(kmsg, space, option);
+ 	if (mr != MACH_MSG_SUCCESS) {
+diff --git a/osfmk/ipc/pandora_rpc_probe.h b/osfmk/ipc/pandora_rpc_probe.h
+new file mode 100644
+index 0000000..b223a2a
+--- /dev/null
++++ b/osfmk/ipc/pandora_rpc_probe.h
+@@ -0,0 +1,89 @@
++/*
++ * PATCH 0341: pandora_rpc_probe v2 -- message-level probe for the display RPC.
++ *
++ * v1 (0340) filtered on (msgh_id >> 16) == 0x5B91, but the constant recorded by
++ * the static analysis is msgh_id 0x5B9171, whose high 16 bits are 0x005B: the
++ * filter rejected every message. v2 accepts (a) the exact id 0x5B9171,
++ * (b) the (subsystem << 16) form, and (c) any sync RPC (MACH_SEND_SYNC_OVERRIDE),
++ * so it also catches the reply/other routines of the same service.
++ *
++ * Observation only. Boot-arg pandora_rpc=1 enables; pandora_rpc_max caps the
++ * output per msgh_id (default 128). The first call prints a one-time banner so
++ * "token off" and "no message" can be told apart in the log.
++ */
++#ifndef _IPC_PANDORA_RPC_PROBE_H_
++#define _IPC_PANDORA_RPC_PROBE_H_
++
++#include <pexpert/pexpert.h>
++
++#define PANDORA_RPC_ID_EXACT	0x5B9171u
++#define PANDORA_RPC_SUBSYS	0x5B91u
++#define PANDORA_RPC_IDS		16
++
++static int      prpc_state = 0;		/* 0 unknown, 1 on, 2 off */
++static unsigned prpc_max = 128;
++static unsigned prpc_seen[PANDORA_RPC_IDS];
++static unsigned prpc_ids[PANDORA_RPC_IDS];
++
++static inline int
++pandora_rpc_enabled(void)
++{
++	if (prpc_state == 0) {
++		int on = 0;
++		prpc_state = (PE_parse_boot_argn("pandora_rpc", &on, sizeof(on)) && on) ? 1 : 2;
++		if (prpc_state == 1) {
++			unsigned m = 0;
++			if (PE_parse_boot_argn("pandora_rpc_max", &m, sizeof(m)) && m != 0) {
++				prpc_max = m;
++			}
++			printf("PANDORA RPC: probe on, id %#x subsys %#x max %u\n",
++			    PANDORA_RPC_ID_EXACT, PANDORA_RPC_SUBSYS, prpc_max);
++		}
++	}
++	return prpc_state == 1;
++}
++
++static inline int
++pandora_rpc_match(mach_msg_id_t id, unsigned opt)
++{
++	unsigned u = (unsigned)id;
++	if (u == PANDORA_RPC_ID_EXACT) {
++		return 1;
++	}
++	if ((u >> 16) == PANDORA_RPC_SUBSYS) {
++		return 1;
++	}
++	if (opt & MACH_SEND_SYNC_OVERRIDE) {
++		return 1;
++	}
++	return 0;
++}
++
++static inline void
++pandora_rpc_log(char side, int pid, mach_msg_id_t id, unsigned opt,
++    unsigned size, uintptr_t dst)
++{
++	if (!pandora_rpc_enabled()) {
++		return;
++	}
++	if (!pandora_rpc_match(id, opt)) {
++		return;
++	}
++	for (unsigned i = 0; i < PANDORA_RPC_IDS; i++) {
++		if (prpc_seen[i] == 0 || prpc_ids[i] == (unsigned)id) {
++			if (prpc_seen[i] >= prpc_max) {
++				return;
++			}
++			prpc_ids[i] = (unsigned)id;
++			prpc_seen[i]++;
++			break;
++		}
++		if (i == PANDORA_RPC_IDS - 1) {
++			return;		/* id table full: stay silent */
++		}
++	}
++	printf("PANDORA RPC: %c pid %d msgh_id %#x opt %#x size %u dst %#llx\n",
++	    side, pid, (unsigned)id, opt, size, (unsigned long long)dst);
++}
++
++#endif /* _IPC_PANDORA_RPC_PROBE_H_ */
