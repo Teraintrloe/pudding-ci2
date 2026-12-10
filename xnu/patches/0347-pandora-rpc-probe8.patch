@@ -1,0 +1,186 @@
+diff --git a/osfmk/ipc/ipc_kmsg.c b/osfmk/ipc/ipc_kmsg.c
+index c029751..4d71e9e 100644
+--- a/osfmk/ipc/ipc_kmsg.c
++++ b/osfmk/ipc/ipc_kmsg.c
+@@ -111,6 +111,8 @@
+ #include <ipc/ipc_object.h>
+ #include <ipc/ipc_space.h>
+ #include <ipc/ipc_port.h>
++#include <kern/task.h>
++#include <ipc/pandora_rpc_probe.h>
+ #include <ipc/ipc_right.h>
+ #include <ipc/ipc_hash.h>
+ #include <ipc/ipc_importance.h>
+@@ -2802,6 +2804,9 @@ ipc_kmsg_send(
+ #endif /* IMPORTANCE_INHERITANCE */
+ 
+ 	hdr = ikm_header(kmsg);
++	pandora_rpc_log_send(task_pid(current_task()), hdr->msgh_id,
++	    (unsigned)option64, hdr->msgh_size, hdr->msgh_remote_port,
++	    (uintptr_t)current_space());
+ 	/* don't allow the creation of a circular loop */
+ 	if (hdr->msgh_bits & MACH_MSGH_BITS_CIRCULAR) {
+ 		ipc_kmsg_destroy(kmsg, IPC_KMSG_DESTROY_ALL);
+@@ -6366,6 +6371,9 @@ ipc_kmsg_copyout(
+ 	mach_msg_return_t mr;
+ 
+ 	ikm_validate_sig(kmsg);
++	pandora_rpc_log_recv(task_pid(current_task()), ikm_header(kmsg)->msgh_id,
++	    (unsigned)option, ikm_header(kmsg)->msgh_size,
++	    ikm_header(kmsg)->msgh_local_port, (uintptr_t)current_space());
+ 
+ 	mr = ipc_kmsg_copyout_header(kmsg, space, option);
+ 	if (mr != MACH_MSG_SUCCESS) {
+diff --git a/osfmk/ipc/pandora_rpc_probe.h b/osfmk/ipc/pandora_rpc_probe.h
+new file mode 100644
+index 0000000..b7c1ca3
+--- /dev/null
++++ b/osfmk/ipc/pandora_rpc_probe.h
+@@ -0,0 +1,147 @@
++/*
++ * PATCH 0347: pandora_rpc_probe v8 -- name the peer of a mach message.
++ *
++ * v7 failed to compile because ipc_kmsg_send's hdr->msgh_remote_port is already
++ * a resolved port object (mach_port_t == struct ipc_port *), not a port name.
++ * v8 therefore drops ipc_object_copyin() entirely and reads the receiver space
++ * pointer with the kernel's own ip_get_receiver_ptr_noauth(), which strips the
++ * PAC and needs no lock. Nothing here dereferences ipc_space fields, so the
++ * PAC-signed ipc_space.is_task trap that sank v4 cannot recur.
++ *
++ * The send hook sits on the v2 anchor that CI has proven patchable; it does NOT
++ * touch the "port = hdr->msgh_remote_port / ip_mq_lock(port)" block, which the
++ * dxb builder rewrites (that is why v5 was silently skipped).
++ *
++ * Observation only: pandora_rpc=1 enables, pandora_rpc_max caps hits per id.
++ * Filter: exact id 0x5B9171, (subsys<<16) form, or any sync RPC.
++ */
++#ifndef _IPC_PANDORA_RPC_PROBE_H_
++#define _IPC_PANDORA_RPC_PROBE_H_
++
++#include <pexpert/pexpert.h>
++#include <ipc/ipc_port.h>
++#include <ipc/ipc_space.h>
++#include <ipc/ipc_object.h>
++#include <kern/task.h>
++
++#define PANDORA_RPC_ID_EXACT	0x5B9171u
++#define PANDORA_RPC_SUBSYS	0x5B91u
++#define PANDORA_RPC_IDS		16
++
++static int      prpc_state = 0;		/* 0 unknown, 1 on, 2 off */
++static unsigned prpc_max = 128;
++static unsigned prpc_seen[PANDORA_RPC_IDS];
++static unsigned prpc_ids[PANDORA_RPC_IDS];
++
++static inline int
++pandora_rpc_enabled(void)
++{
++	if (prpc_state == 0) {
++		int on = 0;
++		prpc_state = (PE_parse_boot_argn("pandora_rpc", &on, sizeof(on)) && on) ? 1 : 2;
++		if (prpc_state == 1) {
++			unsigned m = 0;
++			if (PE_parse_boot_argn("pandora_rpc_max", &m, sizeof(m)) && m != 0) {
++				prpc_max = m;
++			}
++			printf("PANDORA RPC: probe v8 on, id %#x subsys %#x max %u\n",
++			    PANDORA_RPC_ID_EXACT, PANDORA_RPC_SUBSYS, prpc_max);
++		}
++	}
++	return prpc_state == 1;
++}
++
++static inline int
++pandora_rpc_match(mach_msg_id_t id, unsigned opt)
++{
++	unsigned u = (unsigned)id;
++
++	if (u == PANDORA_RPC_ID_EXACT) {
++		return 1;
++	}
++	if ((u >> 16) == PANDORA_RPC_SUBSYS) {
++		return 1;
++	}
++	if (opt & MACH_SEND_SYNC_OVERRIDE) {
++		return 1;
++	}
++	return 0;
++}
++
++static inline int
++pandora_rpc_rate_ok(mach_msg_id_t id)
++{
++	for (unsigned i = 0; i < PANDORA_RPC_IDS; i++) {
++		if (prpc_seen[i] == 0 || prpc_ids[i] == (unsigned)id) {
++			if (prpc_seen[i] >= prpc_max) {
++				return 0;
++			}
++			prpc_ids[i] = (unsigned)id;
++			prpc_seen[i]++;
++			return 1;
++		}
++	}
++	return 0;		/* id table full: stay silent */
++}
++
++/*
++ * An id that already showed up on the send side. The receive hook must accept
++ * these even though its 32-bit option word never carries the 64-bit sync bit:
++ * otherwise a message we watched being sent could never be matched to the task
++ * that finally took it out of the queue -- exactly the question we are asking.
++ */
++static inline int
++pandora_rpc_known(mach_msg_id_t id)
++{
++	for (unsigned i = 0; i < PANDORA_RPC_IDS; i++) {
++		if (prpc_seen[i] != 0 && prpc_ids[i] == (unsigned)id) {
++			return 1;
++		}
++	}
++	return 0;
++}
++
++/*
++ * Value only: ip_get_receiver_ptr_noauth() ptrauth_strips the field and makes
++ * no lock assertion, so this is safe without holding ip_mq_lock and never
++ * touches the PAC-signed task pointer.
++ */
++static inline uintptr_t
++pandora_rpc_space_of_port(ipc_port_t port)
++{
++	if (!IP_VALID(port)) {
++		return 0;
++	}
++	return (uintptr_t)ip_get_receiver_ptr_noauth(port);
++}
++
++static inline void
++pandora_rpc_log_send(int pid, mach_msg_id_t id, unsigned opt, unsigned size,
++    ipc_port_t dst, uintptr_t sspace)
++{
++	if (!pandora_rpc_enabled() || !pandora_rpc_match(id, opt) || !pandora_rpc_rate_ok(id)) {
++		return;
++	}
++	printf("PANDORA RPC: S pid %d msgh_id %#x opt %#x size %u dst %#llx"
++	    " sspace %#llx dspace %#llx\n",
++	    pid, (unsigned)id, opt, size,
++	    (unsigned long long)(uintptr_t)dst,
++	    (unsigned long long)sspace,
++	    (unsigned long long)pandora_rpc_space_of_port(dst));
++}
++
++static inline void
++pandora_rpc_log_recv(int pid, mach_msg_id_t id, unsigned opt, unsigned size,
++    ipc_port_t lport, uintptr_t rspace)
++{
++	if (!pandora_rpc_enabled() || !pandora_rpc_match(id, opt) || !pandora_rpc_rate_ok(id)) {
++		return;
++	}
++	printf("PANDORA RPC: R pid %d msgh_id %#x opt %#x size %u lport %#llx"
++	    " rspace %#llx\n",
++	    pid, (unsigned)id, opt, size,
++	    (unsigned long long)(uintptr_t)lport,
++	    (unsigned long long)rspace);
++}
++
++#endif /* _IPC_PANDORA_RPC_PROBE_H_ */
